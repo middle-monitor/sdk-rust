@@ -1,5 +1,5 @@
 use opentelemetry::global;
-use opentelemetry::trace::{Span, Tracer, TracerProvider as _, Status};
+use opentelemetry::trace::{Span, TraceContextExt, Tracer, TracerProvider as _, Status};
 use opentelemetry::logs::{Logger, LoggerProvider as _, LogRecord, Severity};
 use opentelemetry::Context;
 use opentelemetry::KeyValue;
@@ -287,6 +287,11 @@ pub(crate) async fn submit_application_error_with_config(
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "service": service,
     });
+    // Carry the active trace so the error links to the request that produced it.
+    let span_context = Context::current().span().span_context().clone();
+    if span_context.is_valid() {
+        payload["trace_id"] = serde_json::Value::String(span_context.trace_id().to_string());
+    }
     if let Some(m) = method {
         payload["http_method"] = serde_json::Value::String(m.to_string());
     }
@@ -332,6 +337,88 @@ pub struct HttpContext {
 mod tests {
     use super::*;
     use crate::config::{new_config, LogLevel};
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+
+    // --- error trace correlation ---
+
+    /// Reads one HTTP request off a throwaway listener and returns its body.
+    /// A real mock server would mean a new dev-dependency for a single assertion.
+    async fn capture_one_post(listener: tokio::net::TcpListener) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let len: usize = text
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                    .unwrap_or(0);
+                if raw.len() >= head_end + 4 + len {
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    return text[head_end + 4..].to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn sampled_context(trace_hex: &str) -> Context {
+        let span_context = SpanContext::new(
+            TraceId::from_hex(trace_hex).unwrap(),
+            SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        );
+        Context::current().with_remote_span_context(span_context)
+    }
+
+    /// An error that carries its trace id is what lets the Errors view jump to the
+    /// failing request; without it the backend indexes the error unlinked.
+    #[tokio::test]
+    async fn submit_application_error_carries_trace_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_one_post(listener));
+
+        let config = new_config(format!("http://{}", addr), "svc".into(), None);
+        let trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+        {
+            let _guard = sampled_context(trace_hex).attach();
+            let _ = submit_application_error_with_config(
+                &config, "err", "msg", "f.rs", 10, 500, None, None, None,
+            )
+            .await;
+        }
+
+        let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert_eq!(body["trace_id"], serde_json::Value::String(trace_hex.into()));
+    }
+
+    /// Outside a span the field must be absent: an all-zero id would be indexed as
+    /// a real trace that matches nothing.
+    #[tokio::test]
+    async fn submit_application_error_without_span_omits_trace_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_one_post(listener));
+
+        let config = new_config(format!("http://{}", addr), "svc".into(), None);
+        let _ = submit_application_error_with_config(
+            &config, "err", "msg", "f.rs", 10, 500, None, None, None,
+        )
+        .await;
+
+        let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert!(body.get("trace_id").is_none(), "trace_id must be absent outside a span");
+    }
 
     // --- get_message_from_exception_body ---
 
