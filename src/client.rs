@@ -9,7 +9,7 @@ use opentelemetry_sdk::{
     trace::{Config as TraceConfig, Sampler, Tracer as SdkTracer, TracerProvider},
     Resource,
 };
-use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
+use opentelemetry_semantic_conventions::resource::{HOST_NAME, SERVICE_NAME};
 use opentelemetry_otlp::WithExportConfig;
 
 use crate::config::{Config, LogLevel, should_sample_trace, should_sample_log};
@@ -61,9 +61,17 @@ impl OTelClient {
             return Ok(());
         }
 
-        let resource = Resource::new(vec![
+        // host.name is what lets the backend tie this service's traffic to the
+        // host metrics collected by the agent. Left out when unresolved, rather
+        // than sent empty: an empty term would match no host and silently break
+        // the join.
+        let mut resource_attrs = vec![
             KeyValue::new(SERVICE_NAME, self.config.service.clone()),
-        ]);
+        ];
+        if !self.config.hostname.is_empty() {
+            resource_attrs.push(KeyValue::new(HOST_NAME, self.config.hostname.clone()));
+        }
+        let resource = Resource::new(resource_attrs);
 
         let mut endpoint = self.config.endpoint.clone();
         if endpoint.ends_with("/v1/traces") {

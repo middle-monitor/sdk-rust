@@ -28,8 +28,8 @@ use opentelemetry::{
 };
 
 use crate::client::get_message_from_exception_body;
-use crate::config::should_sample_trace;
-use crate::get_global_client;
+use crate::config::{should_sample_log, should_sample_trace, Config, LogLevel};
+use crate::{get_global_client, MiddleMonitorClient};
 
 const BODY_CAPTURE_LIMIT: usize = 4096;
 // 5xx bodies larger than this are not buffered for message extraction (streaming safety).
@@ -52,6 +52,59 @@ fn span_attributes(method: &str, route: &str, url: &str) -> Vec<KeyValue> {
         KeyValue::new("http.route", route.to_string()),
         KeyValue::new("http.url", url.to_string()),
     ]
+}
+
+/// Maps a response status onto the levels the log sampling rules are written in:
+/// 5xx is the service failing, 4xx is the caller at fault.
+fn http_status_to_level(status: u16) -> LogLevel {
+    if status >= 500 {
+        LogLevel::Error
+    } else if status >= 400 {
+        LogLevel::Warn
+    } else {
+        LogLevel::Info
+    }
+}
+
+/// Builds the log line. The cause is already extracted for the Errors view;
+/// carrying it here is what makes a 5xx line readable without opening the trace.
+/// The `HTTP <status>` fallback is dropped: it would only repeat the status.
+fn request_log_message(method: &str, route: &str, status: u16, cause: &str) -> String {
+    let base = format!("{} {} {}", method, route, status);
+    if cause.is_empty() || cause == format!("HTTP {}", status) {
+        return base;
+    }
+    format!("{}: {}", base, cause)
+}
+
+/// Records one entry per instrumented request, so the Logs view carries
+/// per-service request volume — the half of the correlation that host CPU/memory
+/// metrics cannot provide on their own.
+///
+/// Gated by the log sampling rules, which is what keeps this from becoming an
+/// access-log firehose: with the defaults only failed requests get through (4xx as
+/// WARN, 5xx as ERROR), never the 2xx traffic.
+fn log_http_request(
+    client: &MiddleMonitorClient,
+    cfg: &Config,
+    method: &str,
+    route: &str,
+    status: u16,
+    duration_ms: u128,
+    has_error: bool,
+    cause: &str,
+) {
+    let level = http_status_to_level(status);
+    if !should_sample_log(cfg, route, &level, status, has_error) {
+        return;
+    }
+    let message = request_log_message(method, route, status, cause);
+    let mut attrs = std::collections::HashMap::new();
+    attrs.insert("http.method".to_string(), method.to_string());
+    attrs.insert("http.route".to_string(), route.to_string());
+    attrs.insert("http.status_code".to_string(), status.to_string());
+    attrs.insert("duration_ms".to_string(), duration_ms.to_string());
+    let _ = client.log(&level, &message, Some(&attrs));
 }
 
 pub async fn middleware(req: Request, next: Next) -> Response {
@@ -89,7 +142,9 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         None
     };
 
+    let start = std::time::Instant::now();
     let response = next.run(req).await;
+    let duration_ms = start.elapsed().as_millis();
 
     let status = response.status().as_u16();
     let has_error = status >= 400;
@@ -118,7 +173,17 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         error_span.end();
     }
 
-    if !is_server_error || cfg.disable_http_error_reporting {
+    if !is_server_error {
+        log_http_request(
+            &client,
+            &cfg,
+            &method,
+            &route,
+            status,
+            duration_ms,
+            has_error,
+            "",
+        );
         return response;
     }
 
@@ -147,6 +212,22 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         }
         _ => (format!("HTTP {}", status), response),
     };
+
+    log_http_request(
+        &client,
+        &cfg,
+        &method,
+        &route,
+        status,
+        duration_ms,
+        has_error,
+        &message,
+    );
+
+    // The body was buffered above for the log line too, so this check comes after.
+    if cfg.disable_http_error_reporting {
+        return response;
+    }
 
     // Fire and forget: never delay the response on the Errors API.
     tokio::spawn(async move {
@@ -248,5 +329,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+    }
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+    use crate::config::new_config;
+
+    fn cfg() -> Config {
+        new_config(
+            "http://localhost:19999".to_string(),
+            "svc".to_string(),
+            None,
+        )
+    }
+
+    #[test]
+    fn status_maps_to_the_level_the_sampling_rules_use() {
+        assert_eq!(http_status_to_level(200), LogLevel::Info);
+        assert_eq!(http_status_to_level(301), LogLevel::Info);
+        assert_eq!(http_status_to_level(404), LogLevel::Warn);
+        assert_eq!(http_status_to_level(499), LogLevel::Warn);
+        assert_eq!(http_status_to_level(500), LogLevel::Error);
+        assert_eq!(http_status_to_level(503), LogLevel::Error);
+    }
+
+    /// A 5xx line must name the cause, otherwise the Logs view only repeats what
+    /// the status code already says.
+    #[test]
+    fn message_carries_the_cause() {
+        assert_eq!(
+            request_log_message("POST", "/api/orders", 500, "pq: duplicate key"),
+            "POST /api/orders 500: pq: duplicate key"
+        );
+    }
+
+    #[test]
+    fn message_drops_the_generic_fallback() {
+        assert_eq!(
+            request_log_message("GET", "/api/x", 500, "HTTP 500"),
+            "GET /api/x 500"
+        );
+        assert_eq!(
+            request_log_message("GET", "/api/x", 500, ""),
+            "GET /api/x 500"
+        );
+    }
+
+    /// Successful traffic must stay out of the Logs view — that volume is what
+    /// traces count — while failed requests must get through, since they are the
+    /// signal the host CPU/memory correlation looks for.
+    #[test]
+    fn default_sampling_keeps_2xx_out_and_failures_in() {
+        let cfg = cfg();
+        let decide = |status: u16, has_error: bool, route: &str| {
+            should_sample_log(
+                &cfg,
+                route,
+                &http_status_to_level(status),
+                status,
+                has_error,
+            )
+        };
+
+        assert!(!decide(200, false, "/api/orders"));
+        assert!(decide(429, true, "/api/orders"));
+        assert!(decide(500, true, "/api/orders"));
+        // Health probes run every few seconds on every service: capturing them
+        // would dominate the view and shift the correlation baseline.
+        assert!(!decide(200, false, "/health"));
     }
 }

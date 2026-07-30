@@ -109,6 +109,12 @@ pub struct Config {
     /// otherwise every failure is recorded twice: once with the real cause,
     /// once with whatever the response body carries.
     pub disable_http_error_reporting: bool,
+    /// Host this service runs on, labelling every export so a CPU or memory
+    /// anomaly on a host correlates with the traffic of the services running on
+    /// it. Defaults to the OS hostname — inside a container that is the container
+    /// ID, so set `MIDDLE_MONITOR_HOSTNAME` to the host as Middle-Monitor names
+    /// it, otherwise nothing joins the two sides.
+    pub hostname: String,
 }
 
 pub fn default_sampling_config() -> SamplingConfig {
@@ -137,7 +143,23 @@ pub fn new_config(
         protocol: "http".to_string(),
         timeout_seconds: 5,
         disable_http_error_reporting: false,
+        hostname: default_hostname(),
     }
+}
+
+/// Host label for exports: `MIDDLE_MONITOR_HOSTNAME` when the deployment sets it,
+/// the OS hostname otherwise. Resolved here rather than in `config_from_env` alone
+/// so `init_with_config`, which never reads the environment, still labels its
+/// exports with the right host. Empty when unresolvable, so the attribute is left
+/// out rather than sent blank — an empty host matches nothing.
+pub fn default_hostname() -> String {
+    if let Ok(h) = env::var("MIDDLE_MONITOR_HOSTNAME") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    gethostname::gethostname().to_string_lossy().to_string()
 }
 
 pub fn config_from_env() -> Result<Config, crate::error::Error> {
@@ -326,6 +348,7 @@ mod tests {
             "MIDDLE_MONITOR_TOKEN", "OTEL_EXPORTER_OTLP_HEADERS",
             "MIDDLE_MONITOR_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL",
             "MIDDLE_MONITOR_TRACES_SAMPLING", "MIDDLE_MONITOR_LOGS_LEVELS",
+            "MIDDLE_MONITOR_HOSTNAME",
             "MIDDLE_MONITOR_LOGS_MIN_HTTP_STATUS",
         ] {
             std::env::remove_var(k);
@@ -737,4 +760,31 @@ mod tests {
     fn matches_route_wildcard_middle() {
         assert!(matches_route("/api/users/123/profile", "/api/*/profile"));
     }
+
+    /// A container's hostname is its container ID, which matches no host in
+    /// Middle-Monitor, so the explicit value must win: it is the only thing that
+    /// lets host metrics and this service's traffic be correlated.
+    #[test]
+    fn hostname_env_wins_over_os_value() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        clear_env();
+        std::env::set_var("MIDDLE_MONITOR_HOSTNAME", "  host4  ");
+        let cfg = config_from_env().unwrap();
+        assert_eq!(cfg.hostname, "host4");
+        std::env::remove_var("MIDDLE_MONITOR_HOSTNAME");
+    }
+
+    /// init_with_config never reads the environment, so resolving the label in
+    /// new_config is what keeps that entry point from exporting a container ID.
+    #[test]
+    fn hostname_falls_back_to_os_value() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        clear_env();
+        let cfg = new_config("http://localhost:8080".to_string(), "svc".to_string(), None);
+        assert_eq!(
+            cfg.hostname,
+            gethostname::gethostname().to_string_lossy().to_string()
+        );
+    }
+
 }

@@ -1,6 +1,6 @@
 [package]
 name = "middle-monitor-sdk"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 authors = ["Middle-Monitor"]
 description = "Rust SDK for Middle-Monitor error reporting with OpenTelemetry"
@@ -19,6 +19,7 @@ serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
 rand = "0.8"
 axum = { version = "0.7", optional = true, default-features = false, features = ["matched-path"] }
+gethostname = "1"
 
 [features]
 axum = ["dep:axum"]
