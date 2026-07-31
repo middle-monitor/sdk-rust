@@ -35,6 +35,27 @@ impl LogLevel {
     }
 }
 
+/// What the HTTP middlewares record as the caller's address.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClientIpMode {
+    /// Keeps the network the caller comes from and drops the host part: enough to
+    /// recognise a scanner, not enough to single out a person.
+    Anonymized,
+    Full,
+    Off,
+}
+
+impl ClientIpMode {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "anonymized" => Some(ClientIpMode::Anonymized),
+            "full" => Some(ClientIpMode::Full),
+            "off" => Some(ClientIpMode::Off),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TracesSamplingConfig {
     // -1 = auto (uses the default sampling rate); 0.0–1.0 for an explicit rate
@@ -115,6 +136,12 @@ pub struct Config {
     /// ID, so set `MIDDLE_MONITOR_HOSTNAME` to the host as Middle-Monitor names
     /// it, otherwise nothing joins the two sides.
     pub hostname: String,
+    /// What the HTTP middlewares record as the caller's address on each request
+    /// log. An IP address is personal data: the default keeps the network
+    /// (203.0.113.0) and drops the host part, which still tells a scanner apart
+    /// from real traffic. `Full` needs a documented legal basis, `Off` records
+    /// nothing.
+    pub client_ip: ClientIpMode,
 }
 
 pub fn default_sampling_config() -> SamplingConfig {
@@ -144,6 +171,7 @@ pub fn new_config(
         timeout_seconds: 5,
         disable_http_error_reporting: false,
         hostname: default_hostname(),
+        client_ip: ClientIpMode::Anonymized,
     }
 }
 
@@ -193,6 +221,17 @@ pub fn config_from_env() -> Result<Config, crate::error::Error> {
 
     let mut cfg = new_config(endpoint, service, token);
     cfg.protocol = protocol;
+
+    if let Ok(mode_str) = env::var("MIDDLE_MONITOR_CLIENT_IP") {
+        if !mode_str.trim().is_empty() {
+            cfg.client_ip = ClientIpMode::from_str(&mode_str).ok_or_else(|| {
+                crate::error::Error::Config(format!(
+                    "MIDDLE_MONITOR_CLIENT_IP must be anonymized, full or off, got {}",
+                    mode_str
+                ))
+            })?;
+        }
+    }
 
     if let Ok(pct_str) = env::var("MIDDLE_MONITOR_TRACES_SAMPLING") {
         let pct: f64 = pct_str

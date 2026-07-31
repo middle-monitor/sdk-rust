@@ -1,5 +1,6 @@
 pub mod config;
 pub mod client;
+pub mod client_ip;
 pub mod error;
 #[cfg(feature = "axum")]
 pub mod axum_middleware;
@@ -11,7 +12,7 @@ use client::{OTelClient, HttpContext};
 
 pub use client::get_message_from_exception_body;
 pub use config::{
-    LogLevel, new_config, config_from_env,
+    ClientIpMode, LogLevel, new_config, config_from_env,
     default_sampling_config, should_sample_trace, should_sample_log,
     SamplingConfig, TracesSamplingConfig, LogsSamplingConfig,
 };

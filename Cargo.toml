@@ -1,6 +1,6 @@
 [package]
 name = "middle-monitor-sdk"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 authors = ["Middle-Monitor"]
 description = "Rust SDK for Middle-Monitor error reporting with OpenTelemetry"
@@ -18,7 +18,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
 rand = "0.8"
-axum = { version = "0.7", optional = true, default-features = false, features = ["matched-path"] }
+# "tokio" is what exposes ConnectInfo, the socket-address fallback for the caller
+# address; an axum app enables it through its own dependency anyway.
+axum = { version = "0.7", optional = true, default-features = false, features = ["matched-path", "tokio"] }
 gethostname = "1"
 
 [features]

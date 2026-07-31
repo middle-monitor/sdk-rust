@@ -13,9 +13,11 @@
 //!     .layer(from_fn(middle_monitor_sdk::axum_middleware::middleware));
 //! ```
 
+use std::net::SocketAddr;
+
 use axum::{
     body::{to_bytes, Body},
-    extract::{MatchedPath, Request},
+    extract::{ConnectInfo, MatchedPath, Request},
     http::header::CONTENT_LENGTH,
     middleware::Next,
     response::Response,
@@ -28,6 +30,7 @@ use opentelemetry::{
 };
 
 use crate::client::get_message_from_exception_body;
+use crate::client_ip::resolve_client_ip;
 use crate::config::{should_sample_log, should_sample_trace, Config, LogLevel};
 use crate::{get_global_client, MiddleMonitorClient};
 
@@ -93,6 +96,7 @@ fn log_http_request(
     duration_ms: u128,
     has_error: bool,
     cause: &str,
+    client_ip: &str,
 ) {
     let level = http_status_to_level(status);
     if !should_sample_log(cfg, route, &level, status, has_error) {
@@ -104,6 +108,10 @@ fn log_http_request(
     attrs.insert("http.route".to_string(), route.to_string());
     attrs.insert("http.status_code".to_string(), status.to_string());
     attrs.insert("duration_ms".to_string(), duration_ms.to_string());
+    // Absent unless cfg.client_ip allows it — see resolve_client_ip.
+    if !client_ip.is_empty() {
+        attrs.insert("client.ip".to_string(), client_ip.to_string());
+    }
     let _ = client.log(&level, &message, Some(&attrs));
 }
 
@@ -122,6 +130,24 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         .unwrap_or_else(|| req.uri().path().to_string());
     let method = req.method().to_string();
     let url = req.uri().to_string();
+
+    // Resolved before the request is consumed by the handler. The socket address is
+    // only there when the app was served with into_make_service_with_connect_info;
+    // without it a directly exposed app records nothing, a proxied one still does.
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let client_ip = resolve_client_ip(
+        &cfg,
+        |name| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_string())
+        },
+        peer,
+    );
 
     let parent_cx =
         global::get_text_map_propagator(|prop| prop.extract(&HeaderExtractor(req.headers())));
@@ -183,6 +209,7 @@ pub async fn middleware(req: Request, next: Next) -> Response {
             duration_ms,
             has_error,
             "",
+            &client_ip,
         );
         return response;
     }
@@ -222,6 +249,7 @@ pub async fn middleware(req: Request, next: Next) -> Response {
         duration_ms,
         has_error,
         &message,
+        &client_ip,
     );
 
     // The body was buffered above for the log line too, so this check comes after.
